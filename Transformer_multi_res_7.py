@@ -69,7 +69,15 @@ class Transformer_multi_res_7(nn.Module):
         self.inference_mode = True
         self.Net_first.set_inference_mode(use_cuda_eval_mode=use_cuda_eval_mode)
         self.Net_stage.set_inference_mode(use_cuda_eval_mode=use_cuda_eval_mode)
-        
+
+    def set_resident(self, gpu_norm=False):
+        self.Net_first.set_resident(gpu_norm=gpu_norm)
+        self.Net_stage.set_resident(gpu_norm=gpu_norm)
+
+    def set_batch_sizes(self, encoder=None, transformer=None):
+        self.Net_first.set_batch_sizes(encoder=encoder, transformer=transformer)
+        self.Net_stage.set_batch_sizes(encoder=encoder, transformer=transformer)
+
     def prepareInputs(self, x, nb_stage, stage_number):
         imgs = torch.moveaxis(x["imgs"], 2, 0)
         

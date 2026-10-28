@@ -33,6 +33,9 @@ class Transformer_8(nn.Module):
         
         self.use_cuda_eval_mode = use_cuda_eval_mode
         self.eval_mode = eval_mode
+        self.resident = False
+        self.gpu_norm = False  # palier B: norm and output_block on the GPU (changes the bits)
+        self.batch_size_patch_embed = None  # palier B: overrides min(2 * batch_size_encoder, 16)
         self.batch_size_encoder = batch_size_encoder
         self.batch_size_transformer = batch_size_transformer
         
@@ -289,22 +292,109 @@ class Transformer_8(nn.Module):
         return x
     
     
+    def forward_stage_resident(self, x, index):
+        # forward_stage in eval mode with the GPU modules kept on the GPU and the activations kept there between
+        # them: same batches, same arithmetic on the same device (norm stays on the CPU), only copies move.
+        B, N, C, H, W = x.shape
+        patch_embed = getattr(self, f"patch_embed{index + 1}")
+        block = getattr(self, f"block{index + 1}")
+        norm = getattr(self, f"norm{index + 1}")
+        pool_block = getattr(self, f"pool_block{index + 1}")
+
+        x = x.reshape(-1, x.shape[2], x.shape[3], x.shape[4])
+        B1 = x.shape[0]
+
+        batch_size = self.batch_size_patch_embed or min(self.batch_size_encoder * 2, 16)
+        x1 = None
+        for index_batch in range(0, B1, batch_size):
+            x2, H1, W1 = patch_embed(x[index_batch:index_batch + batch_size].cuda())
+            if x1 is None:
+                x1 = torch.empty((B1,) + x2.shape[1:], dtype=x2.dtype, device=x2.device)
+            x1[index_batch:index_batch + batch_size] = x2
+        x = x1
+
+        batch_size = self.batch_size_encoder
+        for blk in block:
+            x1 = torch.empty_like(x)
+            for index_batch in range(0, B1, batch_size):
+                x1[index_batch:index_batch + batch_size] = blk(x[index_batch:index_batch + batch_size], H1, W1)
+            x = x1
+
+        x = norm(x) if self.gpu_norm else norm(x.cpu()).cuda()
+
+        x = x.reshape(B1, H1, W1, -1).permute(0, 3, 1, 2).contiguous()
+        x = x.reshape(B, N, x.shape[1], x.shape[2], x.shape[3])
+        x1 = x.permute(0, 3, 4, 1, 2)
+        shape_x1 = x1.shape
+        x1 = x1.reshape(-1, x1.shape[-2], x1.shape[-1])
+
+        x3 = pool_block.forward_resident(x1)
+        x3 = x3.reshape(shape_x1[0], shape_x1[1], shape_x1[2], shape_x1[4])
+        x3 = x3.permute(0, -1, 1, 2)
+
+        if index < self.num_stages - 1:
+            light_block = getattr(self, f"light_block{index + 1}")
+            x2 = light_block.forward_resident(x1)
+            x2 = x2.reshape(shape_x1)
+            x2 = x2.permute(0, 3, 4, 1, 2)
+            return x2, x3
+        else:
+            return x3, None
+
+    def forward_upscale_resident(self, index, x, x_pool):
+        up_block = getattr(self, f"up_block{index + 1}")
+        x = up_block(x.cuda())
+        return torch.cat((x, x_pool.cuda()), dim=1)
+
+    def set_resident(self, gpu_norm=False):
+        """Keeps on the GPU the modules that the eval mode runs on the GPU (all but norm and output_block).
+        gpu_norm (palier B, not bit-identical): norm and output_block on the GPU too."""
+        assert self.eval_mode and self.use_cuda_eval_mode
+        for index in range(self.num_stages):
+            getattr(self, f"patch_embed{index + 1}").cuda()
+            getattr(self, f"block{index + 1}").cuda()
+            getattr(self, f"pool_block{index + 1}").cuda()
+        for index in range(self.num_stages-1):
+            getattr(self, f"up_block{index + 1}").cuda()
+            getattr(self, f"light_block{index + 1}").cuda()
+        if gpu_norm:
+            for index in range(self.num_stages):
+                getattr(self, f"norm{index + 1}").cuda()
+            self.output_block.cuda()
+        self.gpu_norm = gpu_norm
+        self.resident = True
+
+    def set_batch_sizes(self, encoder=None, transformer=None):
+        """Palier B (not bit-identical): images per patch_embed/block batch, pixels per light/pool batch."""
+        if encoder:
+            self.batch_size_encoder = encoder
+            self.batch_size_patch_embed = encoder
+        if transformer:
+            for index in range(self.num_stages):
+                getattr(self, f"pool_block{index + 1}").eval_mode_batch_size = transformer
+            for index in range(self.num_stages-1):
+                getattr(self, f"light_block{index + 1}").eval_mode_batch_size = transformer
+
     def forward(self, x):
         inputs, mask = x
-        x = inputs  
+        x = inputs
         pools = []
+        forward_stage = self.forward_stage_resident if self.resident else self.forward_stage
+        forward_upscale = self.forward_upscale_resident if self.resident else self.forward_upscale
         for i in range(self.num_stages):
-            x, x_pool = self.forward_stage(x=x,
-                                           index=i)
+            x, x_pool = forward_stage(x=x,
+                                      index=i)
 
             pools.append(x_pool)
-            
+
         pools = pools[::-1]
         for i in range(self.num_stages-1):
-            x = self.forward_upscale(i,
-                                     x=x,
-                                     x_pool=pools[i+1])
-        x = self.output_block(x)            
+            x = forward_upscale(i,
+                                x=x,
+                                x_pool=pools[i+1])
+        if self.resident and not self.gpu_norm:
+            x = x.cpu()
+        x = self.output_block(x)
         normal = nn.functional.normalize(x, 2, 1)
         
         normal = normal.to(self.last_device)

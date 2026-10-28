@@ -163,6 +163,17 @@ class TransformerLayer(nn.Module):
             x = self.enc(x)
         return x
 
+    def forward_resident(self, x):
+        # Same batches as the eval-mode forward, with enc and activations kept on the GPU.
+        x1 = None
+        batch_size = self.eval_mode_batch_size
+        for index in range(0, x.shape[0], batch_size):
+            x2 = self.enc(x[index:index + batch_size].cuda())
+            if x1 is None:
+                x1 = torch.empty((x.shape[0],) + x2.shape[1:], dtype=x2.dtype, device=x2.device)
+            x1[index:index + batch_size] = x2
+        return x1
+
 
     
 class TransformerLayer_pooling(nn.Module):
@@ -229,6 +240,17 @@ class TransformerLayer_pooling(nn.Module):
             x = self.dec(x)
         feat = x.view(-1, self.num_outputs * self.dim_hidden)
         return feat
+
+    def forward_resident(self, x):
+        # Same batches as the eval-mode forward, with enc, dec and activations kept on the GPU.
+        x1 = None
+        batch_size = self.eval_mode_batch_size
+        for index in range(0, x.shape[0], batch_size):
+            x2 = self.dec(self.enc(x[index:index + batch_size].cuda()))
+            if x1 is None:
+                x1 = torch.empty((x.shape[0],) + x2.shape[1:], dtype=x2.dtype, device=x2.device)
+            x1[index:index + batch_size] = x2
+        return x1.view(-1, self.num_outputs * self.dim_hidden)
     
 
 
